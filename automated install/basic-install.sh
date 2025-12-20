@@ -116,11 +116,11 @@ c=70
 PIHOLE_META_PACKAGE_CONTROL_APT=$(
     cat <<EOM
 Package: pihole-meta
-Version: 0.6
+Version: 0.7
 Maintainer: Pi-hole team <adblock@pi-hole.net>
 Architecture: all
 Description: Pi-hole dependency meta package
-Depends: awk,bash-completion,binutils,ca-certificates,cron|cron-daemon,curl,dialog,bind9-dnsutils|dnsutils,dns-root-data,git,grep,iproute2,iputils-ping,jq,libcap2,libcap2-bin,lshw,procps,psmisc,sudo,unzip
+Depends: awk,bash-completion,binutils,ca-certificates,cron|cron-daemon|systemd,curl,dialog,bind9-dnsutils|dnsutils,dns-root-data,git,grep,iproute2,iputils-ping,jq,libcap2,libcap2-bin,logrotate,lshw,procps,psmisc,sudo,unzip
 Section: contrib/metapackages
 Priority: optional
 EOM
@@ -130,12 +130,12 @@ EOM
 PIHOLE_META_PACKAGE_CONTROL_RPM=$(
     cat <<EOM
 Name: pihole-meta
-Version: 0.3
+Version: 0.4
 Release: 1
 License: EUPL
 BuildArch: noarch
 Summary: Pi-hole dependency meta package
-Requires: bash-completion,bind-utils,binutils,ca-certificates,chkconfig,cronie,curl,dialog,findutils,gawk,git,grep,iproute,jq,libcap,lshw,procps-ng,psmisc,sudo,unzip
+Requires: bash-completion,bind-utils,binutils,ca-certificates,chkconfig,curl,dialog,findutils,gawk,git,grep,iproute,jq,libcap,logrotate,lshw,procps-ng,psmisc,sudo,unzip
 %description
 Pi-hole dependency meta package
 %prep
@@ -143,6 +143,10 @@ Pi-hole dependency meta package
 %files
 %install
 %changelog
+* Thu Dec 18 2025 Pi-hole Team - 0.4
+- Remove cronie from the list of dependencies to use systemd .timers instead
+- Add logrotate to the list of dependencies
+
 * Mon Jul 14 2025 Pi-hole Team - 0.3
 - Remove nmap-ncat from the list of dependencies
 
@@ -259,6 +263,15 @@ is_command() {
     local check_command="$1"
 
     command -v "${check_command}" >/dev/null 2>&1
+}
+
+is_pid1() {
+    # Checks to see if the given command runs as PID 1
+    local is_pid1="$1"
+
+    # select PID 1, format output to show only CMD column without header
+    # quietly grep for a match on the function passed parameter
+    ps --pid 1 --format comm= | grep -q "${is_pid1}"
 }
 
 check_fresh_install() {
@@ -1210,13 +1223,26 @@ installConfigs() {
     fi
 
     # Install pihole-FTL systemd or init.d service, based on whether systemd is the init system or not
-    if ps -p 1 -o comm= | grep -q systemd; then
+    if is_pid1 systemd; then
         install -T -m 0644 "${PI_HOLE_LOCAL_REPO}/advanced/Templates/pihole-FTL.systemd" '/etc/systemd/system/pihole-FTL.service'
 
         # Remove init.d service if present
         if [[ -e '/etc/init.d/pihole-FTL' ]]; then
             rm '/etc/init.d/pihole-FTL'
             update-rc.d pihole-FTL remove
+        fi
+
+        # Install cron-equivalent systemd timers
+        install -T -m 0644 "${PI_HOLE_LOCAL_REPO}/advanced/Templates/pihole-log-flush.systemd" '/etc/systemd/system/pihole-log-flush.service'
+        install -T -m 0644 "${PI_HOLE_LOCAL_REPO}/advanced/Templates/pihole-log-flush.timer" '/etc/systemd/system/pihole-log-flush.timer'
+        install -T -m 0644 "${PI_HOLE_LOCAL_REPO}/advanced/Templates/pihole-update-gravity.systemd" '/etc/systemd/system/pihole-update-gravity.service'
+        install -T -m 0644 "${PI_HOLE_LOCAL_REPO}/advanced/Templates/pihole-update-gravity.timer" '/etc/systemd/system/pihole-update-gravity.timer'
+        install -T -m 0644 "${PI_HOLE_LOCAL_REPO}/advanced/Templates/pihole-updatechecker.systemd" '/etc/systemd/system/pihole-updatechecker.service'
+        install -T -m 0644 "${PI_HOLE_LOCAL_REPO}/advanced/Templates/pihole-updatechecker.timer" '/etc/systemd/system/pihole-updatechecker.timer'
+
+        # Remove old cronjob if present
+        if [[ -e '/etc/cron.d/pihole' ]]; then
+            rm '/etc/cron.d/pihole'
         fi
 
         # Load final service
@@ -1660,8 +1686,10 @@ installPihole() {
         exit 1
     fi
 
-    # Install the cron file
-    installCron
+    # Install the cron file only when not using systemd.timer
+    if is_pid1 systemd; then
+        installCron
+    fi
 
     # Install the logrotate file
     installLogrotate || true
@@ -2427,6 +2455,12 @@ main() {
     enable_service pihole-FTL
 
     restart_service pihole-FTL
+
+    if is_pid1 systemd; then
+        enable_service pihole-log-flush.timer
+        enable_service pihole-update-gravity.timer
+        enable_service pihole-updatechecker.timer
+    fi
 
     if [[ "${fresh_install}" == true ]]; then
         # apply settings to pihole.toml
